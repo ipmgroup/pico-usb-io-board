@@ -48,7 +48,8 @@
 #define div_round_up(n,d)   (((n) + (d) - 1) / (d))
 
 struct {
-    uint32_t freq;
+    uint32_t freq;          // achieved clock
+    uint32_t freq_req;      // last requested clock, to skip reprogramming
     uint8_t mode;
     uint8_t bpw;
 } dln2_spi_config;
@@ -202,6 +203,7 @@ static bool dln2_spi_set_frequency(struct dln2_slot *slot)
     else if (cmd->speed > dln2_spi_max_frequency())
         cmd->speed = dln2_spi_max_frequency();
 
+    dln2_spi_config.freq_req = cmd->speed;
     speed = spi_set_baudrate(spi_default, cmd->speed);
     LOG1("SPI: actual frequency: %uHz\n", speed);
     dln2_spi_config.freq = speed;
@@ -213,17 +215,17 @@ static bool dln2_spi_set_frequency(struct dln2_slot *slot)
 static void dln2_spi_cs_active(bool active)
 {
     // http://dlnware.com/dll/DlnSpiMasterSetDelayAfterSS
-    // With a 0ns delay time, the actual delay will be equal to 1/2 of the SPI clock frequency
-    uint64_t us = div_round_up(dln2_spi_config.freq, 2 * 1000000);
-    LOG1("    CS=%s wait=%llu\n", active ? "activate" : "deactivate", us);
+    // With a 0ns delay time, the actual delay is half an SPI clock period.
+    uint32_t cycles = clock_get_hz(clk_sys) / (2 * dln2_spi_config.freq) + 1;
+    LOG1("    CS=%s wait=%u cycles\n", active ? "activate" : "deactivate", cycles);
 
     if (!active)
-        sleep_us(us);
+        busy_wait_at_least_cycles(cycles);
 
     gpio_put(PICO_DEFAULT_SPI_CSN_PIN, !active);
 
     if (active)
-        sleep_us(us);
+        busy_wait_at_least_cycles(cycles);
 }
 
 static bool dln2_spi_read_write(struct dln2_slot *slot)
@@ -450,6 +452,136 @@ static uint dln2_spi_get_frequency(struct dln2_slot *slot, uint32_t freq)
     return dln2_response_u32(slot, freq);
 }
 
+/*
+ * DLN2_SPI_MESSAGE: a whole spi_message in one USB exchange. Not part of the
+ * Diolan protocol; the spi-dln2x host driver probes for it.
+ *
+ * request:  u8 port, u8 nseg, then nseg segments:
+ *             u16 len, u8 flags, u8 delay_us, u32 speed_hz (0 = keep),
+ *             len tx bytes if flags & TX
+ * response: u16 rx_total, then the bytes of every segment with flags & RX,
+ *           in order
+ *
+ * CS goes low before the first segment and high after the last one. A
+ * segment with CS_CHANGE releases CS after it and asserts it again before
+ * the next. delay_us is waited after the segment.
+ */
+#define DLN2_SPI_MESSAGE                        DLN2_SPI_CMD(0x60)
+#define DLN2_SPI_MSG_TX                         (1 << 0)
+#define DLN2_SPI_MSG_RX                         (1 << 1)
+#define DLN2_SPI_MSG_CS_CHANGE                  (1 << 2)
+#define DLN2_SPI_MSG_MAX_RX                     (DLN2_RX_URB_SIZE - sizeof(struct dln2_response) - 2)
+
+struct dln2_spi_msg_seg {
+    uint16_t len;
+    uint8_t flags;
+    uint8_t delay_us;
+    uint32_t speed_hz;
+} TU_ATTR_PACKED;
+
+static uint8_t dln2_spi_msg_tx[DLN2_BATCH_MAX_TX];
+static uint8_t dln2_spi_msg_rx[DLN2_SPI_MSG_MAX_RX];
+
+static bool dln2_spi_message(struct dln2_slot *slot)
+{
+    uint8_t *p = dln2_slot_header_data(slot);
+    size_t left = dln2_slot_header_data_size(slot);
+    uint16_t rx_total = 0;
+
+    if (left < 2)
+        return dln2_response_error(slot, DLN2_RES_INVALID_COMMAND_SIZE);
+    uint8_t port = p[0], nseg = p[1];
+    p += 2;
+    left -= 2;
+    if (port)
+        return dln2_response_error(slot, DLN2_RES_INVALID_PORT_NUMBER);
+
+    // Validate the whole request before touching the bus.
+    uint8_t *walk = p;
+    size_t wleft = left;
+    for (uint i = 0; i < nseg; i++) {
+        struct dln2_spi_msg_seg seg;
+        if (wleft < sizeof(seg))
+            return dln2_response_error(slot, DLN2_RES_INVALID_COMMAND_SIZE);
+        memcpy(&seg, walk, sizeof(seg));
+        walk += sizeof(seg);
+        wleft -= sizeof(seg);
+        if (seg.flags & DLN2_SPI_MSG_TX) {
+            if (wleft < seg.len)
+                return dln2_response_error(slot, DLN2_RES_INVALID_COMMAND_SIZE);
+            walk += seg.len;
+            wleft -= seg.len;
+        }
+        if (seg.flags & DLN2_SPI_MSG_RX)
+            rx_total += seg.len;
+        if (seg.len > DLN2_BATCH_MAX_TX || rx_total > DLN2_SPI_MSG_MAX_RX)
+            return dln2_response_error(slot, DLN2_RES_INVALID_BUFFER_SIZE);
+    }
+    if (wleft)
+        return dln2_response_error(slot, DLN2_RES_INVALID_COMMAND_SIZE);
+
+    // The request lives in the slot buffer, which the response overwrites, so
+    // the rx bytes are collected in a separate buffer first.
+    uint16_t rx_pos = 0;
+    bool selected = false;
+    for (uint i = 0; i < nseg; i++) {
+        struct dln2_spi_msg_seg seg;
+        memcpy(&seg, p, sizeof(seg));
+        p += sizeof(seg);
+        const uint8_t *tx = NULL;
+        if (seg.flags & DLN2_SPI_MSG_TX) {
+            tx = p;
+            p += seg.len;
+        }
+
+        if (seg.speed_hz && seg.speed_hz != dln2_spi_config.freq_req) {
+            uint32_t s = seg.speed_hz;
+            dln2_spi_config.freq_req = s;
+            if (s < dln2_spi_min_frequency())
+                s = dln2_spi_min_frequency();
+            else if (s > dln2_spi_max_frequency())
+                s = dln2_spi_max_frequency();
+            dln2_spi_config.freq = spi_set_baudrate(spi_default, s);
+        }
+
+        if (!selected) {
+            dln2_spi_cs_active(true);
+            selected = true;
+        }
+
+        if (seg.len) {
+            if (seg.flags & DLN2_SPI_MSG_RX) {
+                uint8_t *rx = dln2_spi_msg_rx + rx_pos;
+                if (tx)
+                    spi_write_read_blocking(spi_default, tx, rx, seg.len);
+                else
+                    spi_read_blocking(spi_default, 0, rx, seg.len);
+                rx_pos += seg.len;
+            } else if (tx) {
+                spi_write_blocking(spi_default, tx, seg.len);
+            } else {
+                // clocks only, e.g. a dummy phase
+                memset(dln2_spi_msg_tx, 0, seg.len);
+                spi_write_blocking(spi_default, dln2_spi_msg_tx, seg.len);
+            }
+        }
+
+        if (seg.delay_us)
+            busy_wait_us_32(seg.delay_us);
+
+        bool last = i + 1 == nseg;
+        if (last || (seg.flags & DLN2_SPI_MSG_CS_CHANGE)) {
+            dln2_spi_cs_active(false);
+            selected = false;
+        }
+    }
+
+    uint8_t *out = dln2_slot_response_data(slot);
+    put_unaligned_le16(rx_pos, out);
+    memcpy(out + 2, dln2_spi_msg_rx, rx_pos);
+    return dln2_response(slot, 2 + rx_pos);
+}
+
 bool dln2_handle_spi(struct dln2_slot *slot)
 {
     struct dln2_header *hdr = dln2_slot_header(slot);
@@ -485,6 +617,8 @@ bool dln2_handle_spi(struct dln2_slot *slot)
         return dln2_spi_get_frequency(slot, dln2_spi_min_frequency());
     case DLN2_SPI_GET_MAX_FREQUENCY:
         return dln2_spi_get_frequency(slot, dln2_spi_max_frequency());
+    case DLN2_SPI_MESSAGE:
+        return dln2_spi_message(slot);
     default:
         LOG1("SPI: unknown command 0x%02x\n", hdr->id);
         return dln2_response_error(slot, DLN2_RES_COMMAND_NOT_SUPPORTED);
