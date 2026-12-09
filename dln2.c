@@ -154,9 +154,15 @@ bool dln2_init(uint8_t rhport, uint8_t ep_out, uint8_t ep_in)
     return true;
 }
 
+// A response whose length is a multiple of the bulk packet size ends with a
+// full packet, so the host keeps waiting for more. A zero-length packet after
+// it ends the transfer. Without it the host times out after 200 ms and the
+// late data spoils the next command.
+static bool dln2_in_zlp_pending;
+
 static void dln2_slot_in_xfer(void)
 {
-    if (dln2_slot_in)
+    if (dln2_slot_in || dln2_in_zlp_pending)
         return;
 
     LOG2("%s:\n", __func__);
@@ -328,6 +334,13 @@ bool dln2_xfer_in(size_t len)
 {
     LOG2("%s: len=%zu\n", __func__, len);
 
+    if (dln2_in_zlp_pending) {
+        // the zero-length packet went out
+        dln2_in_zlp_pending = false;
+        dln2_slot_in_xfer();
+        return true;
+    }
+
     struct dln2_slot *slot = dln2_slot_in;
     TU_ASSERT(slot);
 
@@ -343,6 +356,12 @@ bool dln2_xfer_in(size_t len)
 
     if (!dln2_slot_out)
         dln2_queue_slot_out();
+
+    if (len && !(len % CFG_DLN2_BULK_ENPOINT_SIZE) &&
+        usbd_edpt_xfer(dln2_rhport, dln2_ep_in, NULL, 0)) {
+        dln2_in_zlp_pending = true;
+        return true;
+    }
 
     dln2_slot_in_xfer();
 

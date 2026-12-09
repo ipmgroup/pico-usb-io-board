@@ -49,7 +49,12 @@ struct dln2_response {
 } TU_ATTR_PACKED;
 
 #define DLN2_MAX_SLOTS   16
-#define DLN2_BUF_SIZE    (256 + sizeof(struct dln2_response))
+// The Linux dln2 driver receives into 512-byte URBs, so a response never
+// exceeds that. Requests carry up to 256 data bytes plus headers in the
+// classic commands and up to DLN2_BATCH_MAX_TX in the batch commands.
+#define DLN2_RX_URB_SIZE    512
+#define DLN2_BATCH_MAX_TX   768
+#define DLN2_BUF_SIZE    (DLN2_BATCH_MAX_TX + 64)
 
 struct dln2_slot {
     uint8_t data[DLN2_BUF_SIZE];
